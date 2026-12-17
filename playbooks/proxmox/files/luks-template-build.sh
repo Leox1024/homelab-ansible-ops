@@ -7,6 +7,10 @@
 # Attach the source disk after the helper has booted: it has the same partition UUIDs as
 # the helper's own root.
 #
+# To replace an existing template, give the new disk the same VMID and add back the
+# automation user's PVETemplateUser ACL on /vms/<id>: `qm destroy --purge` removes it,
+# and vm-create.yml then fails at "Clone the template" with 403 (VM.Clone).
+#
 # The root opens at boot with a key file kept in the initramfs. Every clone shares it
 # until vm-create.yml re-encrypts the disk with a key of its own and binds it to Tang.
 #
@@ -83,6 +87,22 @@ EOF
 chroot "$T" apt-get -qq update
 chroot "$T" apt-get -qq install -y cryptsetup cryptsetup-initramfs clevis clevis-luks \
   clevis-initramfs qemu-guest-agent curl >/dev/null
+
+# The cloud image ships grub-cloud-amd64, which reinstalls GRUB for BIOS and for UEFI on
+# every GRUB update. This disk has no EFI partition, so the UEFI step fails and leaves
+# grub-cloud-amd64 half-configured: cloud-init's first-boot upgrade fails (vm-create.yml
+# stops) and unattended-upgrades stops installing updates. grub-pc installs for BIOS only.
+# No install device during the build (grub-install runs on $DST below); clones get the
+# disk Proxmox gives them (scsi0), for later GRUB updates.
+echo "grub-pc grub-pc/install_devices_empty boolean true" | chroot "$T" debconf-set-selections
+chroot "$T" apt-get -qq install -y grub-pc grub-cloud-amd64- >/dev/null
+chroot "$T" apt-get -qq autoremove --purge -y >/dev/null
+echo "grub-pc grub-pc/install_devices multiselect /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi0" \
+  | chroot "$T" debconf-set-selections
+echo "grub-pc grub-pc/install_devices_empty boolean false" | chroot "$T" debconf-set-selections
+[ -z "$(chroot "$T" dpkg --audit)" ] || die "dpkg reports half-installed packages"
+! chroot "$T" dpkg -s grub-cloud-amd64 2>/dev/null | grep -q '^Status: install' \
+  || die "grub-cloud-amd64 is still installed"
 
 echo 'KEYFILE_PATTERN="/etc/luks/*.key"' >>"$T/etc/cryptsetup-initramfs/conf-hook"
 printf 'UMASK=0077\nMODULES=most\n' >"$T/etc/initramfs-tools/conf.d/luks-template"
